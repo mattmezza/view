@@ -323,7 +323,6 @@ static void submit_job(App *a, PrintSettings p) {
     signal(SIGPIPE, SIG_IGN);
     close(ConnectionNumber(a->display));
     close(a->ipc.server);
-    close(a->ipc.lock);
     if (a->update_fd >= 0) close(a->update_fd);
     if (a->metadata.extra.fd >= 0) close(a->metadata.extra.fd);
     if (a->print.printers.fd >= 0) close(a->print.printers.fd);

@@ -559,6 +559,42 @@ static void pdf_highlights(App *a, int index, cui_rect bounds) {
     if (page) FPDF_ClosePage(page);
 }
 
+static int page_render_width(cui_rect page) { return fmin(4096, fmax(24, roundf(page.w))); }
+
+static Image fitted_picture(App *a, cui_rect *bounds) {
+    Document *d = &a->doc;
+    cui_rect c = a->layout.canvas;
+    Image im = d->picture;
+    float w = fmax(1, round(im.w * a->layout.scale)), h = fmax(1, round(im.h * a->layout.scale));
+    *bounds = (cui_rect){roundf((c.w - w) / 2 + a->pan), roundf((c.h - h) / 2 - a->scroll), w, h};
+    if (a->layout.scale < .8 && w * h < 10000000) {
+        if (d->scaled_picture.w != (int)w || d->scaled_picture.h != (int)h) {
+            image_free(&d->scaled_picture);
+            d->scaled_picture = image_resize(im, (int)w, (int)h);
+        }
+        if (d->scaled_picture.pixels) im = d->scaled_picture;
+    }
+    return im;
+}
+
+void app_prepare_document(App *a) {
+    Document *d = &a->doc;
+    a->scale_mode = d->pdf ? SCALE_WIDTH : SCALE_FIT;
+    app_layout(a);
+    if (!d->pdf) {
+        cui_rect bounds;
+        fitted_picture(a, &bounds);
+        return;
+    }
+    ++d->stamp;
+    cui_rect c = a->layout.canvas;
+    for (int i = 0; i < d->count && i < 32; ++i) {
+        cui_rect page = app_page_rect(a, i);
+        if (page.y >= c.y + c.h) break;
+        document_cached(d, i, false, page_render_width(page), true, &a->thumb_pending);
+    }
+}
+
 static void canvas(App *a) {
     Document *d = &a->doc;
     cui_rect c = a->layout.canvas;
@@ -575,24 +611,15 @@ static void canvas(App *a) {
             if (!a->presenting)
                 fill(a, (cui_rect){p.x - 1, p.y - 1, p.w + 2, p.h + 2}, palette(a, BORDER), 0);
             fill(a, p, (cui_color){255, 255, 255, 255}, 0);
-            int width = fmin(4096, fmax(24, roundf(p.w)));
-            Image *im = document_cached(d, i, false, width, true, &a->thumb_pending);
+            Image *im = document_cached(d, i, false, page_render_width(p), true, &a->thumb_pending);
             if (im) image(a, *im, p, (cui_rect){0}, false, (cui_color){.a = 255});
             else label(a, (cui_rect){p.x, p.y, p.w, p.h}, "Page unavailable", a->config.font_size,
                        BORDER, false, false, CUI_ALIGN_CENTER);
             if (!a->presenting) pdf_highlights(a, i, p);
         }
     } else if (d->picture.pixels) {
-        Image im = d->picture;
-        float w = fmax(1, round(im.w * a->layout.scale)), h = fmax(1, round(im.h * a->layout.scale));
-        cui_rect p = {roundf((c.w - w) / 2 + a->pan), roundf((c.h - h) / 2 - a->scroll), w, h};
-        if (a->layout.scale < .8 && w * h < 10000000) {
-            if (d->scaled_picture.w != (int)w || d->scaled_picture.h != (int)h) {
-                image_free(&d->scaled_picture);
-                d->scaled_picture = image_resize(im, (int)w, (int)h);
-            }
-            if (d->scaled_picture.pixels) im = d->scaled_picture;
-        }
+        cui_rect p;
+        Image im = fitted_picture(a, &p);
         image(a, im, p, (cui_rect){0}, false, (cui_color){.a = 255});
     } else {
         float x = (c.w - 56) / 2, y = c.h / 2 - 88;
@@ -606,6 +633,24 @@ static void canvas(App *a) {
                    true, false)) a->frame_action = OPEN;
     }
     cui_end_box(a->ui);
+}
+
+static void loading(App *a, double time) {
+    const int dots = 12;
+    int head = (int)fmod(time * 16, dots);
+    float x = a->w / 2.f, y = a->h / 2.f - 25;
+    for (int i = 0; i < dots; ++i) {
+        double angle = 2 * M_PI * i / dots - M_PI / 2;
+        int trail = (head + dots - i) % dots;
+        cui_color color = palette(a, ACCENT);
+        color.a = 42 + 213 * (dots - 1 - trail) / (dots - 1);
+        fill(a, (cui_rect){x + 15 * cos(angle) - 2.5, y + 15 * sin(angle) - 2.5, 5, 5}, color, 3);
+    }
+    label(a, (cui_rect){16, y + 26, a->w - 32, 26}, "Loading…", a->config.font_size,
+          FOREGROUND, true, false, CUI_ALIGN_CENTER);
+    label(a, (cui_rect){16, y + 53, a->w - 32, 22}, app_loading_name(a), a->config.font_size - 1,
+          MUTED, false, false, CUI_ALIGN_CENTER);
+    a->next_loading_frame = time + 1.0 / 16;
 }
 
 static void findbar(App *a) {
@@ -884,7 +929,7 @@ static void floating_status(App *a) {
 
 void app_draw(App *a) {
     Image converted[9] = {0};
-    app_layout(a);
+    if (!a->load) app_layout(a);
     a->dirty = false;
     a->frame_action = ACTIONS;
     a->frame_item = -1;
@@ -897,17 +942,20 @@ void app_draw(App *a) {
     if (!cui_begin_frame(a->ui, a->w, a->h, time)) return;
     a->hover_label[0] = 0;
     cui_begin_box(a->ui, cui_id_from(a->ui, "view"), (cui_box){.width = -1, .height = -1});
-    canvas(a);
-    if (!a->fullscreen && !a->presenting) {
-        page_sidebar(a);
-        filmstrip(a);
-        info_sidebar(a);
-        topbar(a);
-        footer(a);
+    if (a->load) loading(a, time);
+    else {
+        canvas(a);
+        if (!a->fullscreen && !a->presenting) {
+            page_sidebar(a);
+            filmstrip(a);
+            info_sidebar(a);
+            topbar(a);
+            footer(a);
+        }
+        findbar(a);
+        if (a->prompt != PROMPT_NONE) prompt(a, converted);
+        floating_status(a);
     }
-    findbar(a);
-    if (a->prompt != PROMPT_NONE) prompt(a, converted);
-    floating_status(a);
     cui_end_box(a->ui);
     cui_draw_list list = cui_end_frame(a->ui);
     if (cui_last_error(a->ui) != CUI_OK) {

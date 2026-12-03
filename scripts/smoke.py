@@ -139,6 +139,15 @@ def main():
         def status():
             return json.loads(cli("status").stdout)
 
+        def socket_command(path, command):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                client.settimeout(3)
+                client.connect(path)
+                client.sendall(command.encode() + b"\0")
+                reply = client.recv(16384)
+                assert reply[:1] == b"0", reply
+                return reply[1:]
+
         def xdo(*args):
             return subprocess.check_output(["xdotool", *map(str, args)], env=env, text=True, timeout=10)
 
@@ -153,13 +162,13 @@ def main():
 
             wait_for(ready)
             assert status()["kind"] == "empty"
-            cli("open", one.relative_to(root))
+            cli("open", "--reuse", one.relative_to(root))
             assert (status()["index"], status()["count"]) == (1, 2)
             cli("next")
             assert status()["path"] == str(two)
             cli("next")
             assert status()["path"] == str(one)
-            assert cli("open", bad, check=False).returncode
+            assert cli("open", "--reuse", bad, check=False).returncode
             assert status()["path"] == str(one)
             cli("zoom", 225)
             assert status()["zoom"] == 225
@@ -246,9 +255,29 @@ def main():
             (applications / "view.desktop").write_text(cli("--desktop-entry", binary).stdout)
             subprocess.run(["xdg-mime", "default", "view.desktop", "application/pdf"],
                            env=env, check=True, timeout=8)
+            original_socket = cli("--socket").stdout.strip()
             subprocess.run(["xdg-open", str(pdf)], env=env, check=True, timeout=8,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            windows = xdo("search", "--onlyvisible", "--class", "^view$").split()
+            assert len(windows) == 2 and win in windows, windows
+            pdf_window = next(window for window in windows if window != win)
+            pdf_socket = cli("--socket").stdout.strip()
+            assert pdf_socket != original_socket
+            assert json.loads(socket_command(original_socket, "status"))["path"] == str(one)
+            before_focus = Path(pdf_socket).stat().st_mtime_ns
+            xdo("windowfocus", pdf_window)
+            wait_for(lambda: Path(pdf_socket).stat().st_mtime_ns > before_focus)
+            xdo("windowfocus", win)
+            wait_for(lambda: cli("--socket").stdout.strip() == original_socket)
+            cli("open", "--reuse", two)
+            assert status()["path"] == str(two)
+            assert json.loads(socket_command(pdf_socket, "status"))["path"] == str(pdf)
+            xdo("windowraise", pdf_window, "windowfocus", pdf_window)
+            wait_for(lambda: cli("--socket").stdout.strip() == pdf_socket)
+            xdo("mousemove", "--window", pdf_window, 350, 300)
             assert (status()["kind"], status()["count"]) == ("pdf", 3)
+            original_window = win
+            win = pdf_window
             cli("goto", "3")
             assert status()["index"] == 3
             initial = status()["sidebar_width"]
@@ -278,27 +307,26 @@ def main():
             assert status()["active_match"] == 2
             cli("clear-search")
             assert status()["matches"] == 0
-            path = cli("--socket").stdout.strip()
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-                client.settimeout(3)
-                client.connect(path)
-                client.sendall(b"status\0")
-                reply = client.recv(16384)
-                assert reply[:1] == b"0" and json.loads(reply[1:])["kind"] == "pdf"
+            assert json.loads(socket_command(pdf_socket, "status"))["kind"] == "pdf"
+            cli("quit")
+            wait_for(lambda: not Path(pdf_socket).exists())
+            assert status()["path"] == str(two)
+            assert xdo("search", "--onlyvisible", "--class", "^view$").strip() == original_window
             cli("quit")
             exit_code = viewer.wait(timeout=8)
             stderr = viewer.stderr.read().decode(errors="replace")
             assert exit_code == 0 and not stderr, (exit_code, stderr)
-            assert not Path(path).exists()
+            assert not Path(original_socket).exists()
             cli("open", one)
             assert status()["path"] == str(one)
+            path = cli("--socket").stdout.strip()
             cli("quit")
             wait_for(lambda: not Path(path).exists())
         finally:
             if viewer.poll() is None:
                 viewer.terminate()
                 viewer.wait(timeout=5)
-        print("X11 cursors, dock sizing, metadata, presentation, CUPS jobs, PDF search, and socket passed.")
+        print("X11 cursors, dock sizing, metadata, presentation, CUPS jobs, PDF search, and window routing passed.")
 
 
 if __name__ == "__main__":

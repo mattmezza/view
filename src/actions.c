@@ -1,9 +1,12 @@
 #include "app.h"
 #include <X11/Xatom.h>
+#include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 void app_toast(App *a, const char *message) {
@@ -32,31 +35,110 @@ static void window_title(App *a) {
     XStoreName(a->display, a->window, title);
 }
 
-bool app_open(App *a, const char *path, const char *password, char error[256]) {
-    char *full = absolute_path(path);
-    if (!full) { snprintf(error, 256, "Invalid path"); return false; }
-    app_close_drag(a);
-    OpenResult result = document_open(&a->doc, full, password, error);
-    if (result == DOC_PASSWORD) {
-        bool retry = a->prompt == PROMPT_PASSWORD && !strcmp(a->password_path, full);
-        snprintf(a->password_path, sizeof a->password_path, "%s", full);
-        app_prompt(a, PROMPT_PASSWORD);
-        if (retry) snprintf(a->prompt_error, sizeof a->prompt_error, "Incorrect password");
-    }
-    free(full);
-    if (result != DOC_OK) return false;
-    metadata_close(&a->metadata);
-    if (a->presenting) app_present(a, false);
-    a->scale_mode = a->doc.pdf ? SCALE_WIDTH : SCALE_FIT;
-    a->zoom = 1;
-    a->scroll = a->pan = 0;
-    a->thumbnail_shift = a->sidebar_shift = a->info_scroll = 0;
-    a->prompt = PROMPT_NONE;
-    a->toast_until = 0;
+typedef struct Load {
+    App preview;
+    pthread_t thread;
+    char *path, *password;
+    bool from_prompt;
+    int reply;
+    OpenResult result;
+    char error[256];
+} Load;
+
+static void *load_document(void *arg) {
+    Load *load = arg;
+    App *preview = &load->preview;
+    if (!preview->doc.path)
+        load->result = document_open(&preview->doc, load->path, load->password, load->error);
+    if (load->result == DOC_OK) app_prepare_document(preview);
+    while (eventfd_write(preview->load_fd, 1) && errno == EINTR) {}
+    return NULL;
+}
+
+static void free_load(Load *load) {
+    if (load->password) explicit_bzero(load->password, strlen(load->password));
+    free(load->password);
+    free(load->path);
+    free(load);
+}
+
+static void open_error(App *a, bool from_prompt, int reply, const char *error) {
+    if (from_prompt) snprintf(a->prompt_error, sizeof a->prompt_error, "%s", error);
+    else app_toast(a, error);
+    if (reply >= 0) ipc_reply(reply, false, error);
     a->dirty = true;
-    window_title(a);
-    app_layout(a);
-    return true;
+}
+
+bool app_open(App *a, const char *path, const char *password, bool from_prompt, int reply) {
+    if (a->load || !*path) {
+        open_error(a, from_prompt, reply, a->load ? "A file is already loading" : "Invalid path");
+        return false;
+    }
+    Load *load = calloc(1, sizeof *load);
+    if (load) {
+        load->path = absolute_path(path);
+        load->password = password ? strdup(password) : NULL;
+        load->from_prompt = from_prompt;
+        load->reply = reply;
+        load->preview = (App){.config = a->config, .w = a->w, .h = a->h,
+            .fullscreen = a->presenting ? a->presentation_was_fullscreen : a->fullscreen,
+            .info = a->info, .sidebar = a->sidebar, .gallery = a->gallery,
+            .thumb_size = a->thumb_size, .sidebar_width = a->sidebar_width, .load_fd = a->load_fd};
+        app_close_drag(a);
+        /* The event loop leaves PDFium to the loader until the thread finishes. */
+        if (load->path && (!password || load->password) &&
+            !pthread_create(&load->thread, NULL, load_document, load)) {
+            a->load = load;
+            a->next_loading_frame = 0;
+            a->dirty = true;
+            return true;
+        }
+        free_load(load);
+    }
+    open_error(a, from_prompt, reply, "Could not start loading the file");
+    return false;
+}
+
+const char *app_loading_name(const App *a) { return base_name(a->load->path); }
+
+void app_finish_open(App *a) {
+    eventfd_t count;
+    if (eventfd_read(a->load_fd, &count)) return;
+    Load *load = a->load;
+    pthread_join(load->thread, NULL);
+    if (load->result == DOC_OK && (load->preview.w != a->w || load->preview.h != a->h)) {
+        load->preview.w = a->w;
+        load->preview.h = a->h;
+        if (!pthread_create(&load->thread, NULL, load_document, load)) return;
+    }
+    a->load = NULL;
+    if (load->result == DOC_OK) {
+        if (a->presenting) app_present(a, false);
+        metadata_close(&a->metadata);
+        document_close(&a->doc);
+        a->doc = load->preview.doc;
+        a->scale_mode = load->preview.scale_mode;
+        a->zoom = 1;
+        a->scroll = a->pan = 0;
+        a->thumbnail_shift = a->sidebar_shift = a->info_scroll = 0;
+        app_prompt(a, PROMPT_NONE);
+        a->toast_until = 0;
+        a->next_thumbnail = now() + .012;
+        window_title(a);
+        app_layout(a);
+        if (load->reply >= 0) ipc_reply(load->reply, true, NULL);
+    } else if (load->result == DOC_PASSWORD) {
+        snprintf(a->password_path, sizeof a->password_path, "%s", load->path);
+        app_prompt(a, PROMPT_PASSWORD);
+        if (load->password)
+            snprintf(a->prompt_error, sizeof a->prompt_error, "Incorrect password");
+        if (load->reply >= 0) ipc_reply(load->reply, false, load->error);
+    } else open_error(a, load->from_prompt, load->reply, load->error);
+    free_load(load);
+}
+
+void app_cancel_open(App *a) {
+    if (a->load->reply >= 0) ipc_reply(a->load->reply, false, "The window closed while loading");
 }
 
 void app_item(App *a, int index) {
@@ -255,10 +337,7 @@ void app_submit(App *a) {
         app_prompt(a, PROMPT_NONE);
     } else if (a->prompt == PROMPT_OPEN || a->prompt == PROMPT_PASSWORD) {
         bool unlock = a->prompt == PROMPT_PASSWORD;
-        char error[256];
-        if (!app_open(a, unlock ? a->password_path : a->input, unlock ? a->input : NULL, error) &&
-            a->prompt != PROMPT_PASSWORD)
-            snprintf(a->prompt_error, sizeof a->prompt_error, "%s", error);
+        app_open(a, unlock ? a->password_path : a->input, unlock ? a->input : NULL, true, -1);
         if (unlock) {
             explicit_bzero(a->input, sizeof a->input);
             a->caret = 0;

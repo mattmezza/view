@@ -350,9 +350,7 @@ static void selection_received(App *a, XSelectionEvent *e) {
                 for (char *line = strtok_r((char *)data, "\r\n", &ctx); line; line = strtok_r(NULL, "\r\n", &ctx)) {
                     char *path = uri_path(line);
                     if (!path) continue;
-                    char error[256];
-                    ok = app_open(a, path, NULL, error);
-                    if (!ok && a->prompt != PROMPT_PASSWORD) app_toast(a, error);
+                    ok = app_open(a, path, NULL, false, -1);
                     break;
                 }
             } else if (a->prompt != PROMPT_NONE && a->prompt != PROMPT_HELP) {
@@ -420,6 +418,17 @@ static void queue_key(App *a, cui_event_type type, cui_key key, unsigned mask) {
     a->dirty = true;
 }
 
+static bool key_matches(const Config *config, Action action, KeySym plain, KeySym actual, unsigned mods) {
+    for (int k = 0; k < 4 && config->keys[action][k].symbol; ++k) {
+        KeySym wanted = config->keys[action][k].symbol;
+        unsigned expected = config->keys[action][k].mods;
+        if ((expected == mods && (wanted == plain || wanted == actual)) ||
+            (!(expected & ShiftMask) && wanted == actual && wanted != plain &&
+             (mods & ~ShiftMask) == expected)) return true;
+    }
+    return false;
+}
+
 static void handle_key(App *a, XKeyEvent *event, bool press) {
     KeySym actual = NoSymbol;
     char input[128];
@@ -432,6 +441,10 @@ static void handle_key(App *a, XKeyEvent *event, bool press) {
     KeySym plain = XkbKeycodeToKeysym(a->display, event->keycode, 0, 0);
     if (actual == NoSymbol) actual = plain;
     unsigned mods = event->state & (ShiftMask | ControlMask | Mod1Mask | Mod4Mask);
+    if (a->load) {
+        if (press && key_matches(&a->config, QUIT, plain, actual, mods)) app_action(a, QUIT);
+        return;
+    }
     if (plain == XK_Control_L || plain == XK_Control_R) {
         a->ctrl = press;
         if (!press) {
@@ -498,15 +511,9 @@ static void handle_key(App *a, XKeyEvent *event, bool press) {
                 return;
             }
             for (int i = 0; i < ACTIONS; ++i) {
-                for (int k = 0; k < 4 && a->config.keys[i][k].symbol; ++k) {
-                    KeySym wanted = a->config.keys[i][k].symbol;
-                    unsigned expected = a->config.keys[i][k].mods;
-                    if ((expected == mods && (wanted == plain || wanted == actual)) ||
-                        (!(expected & ShiftMask) && wanted == actual && wanted != plain &&
-                         (mods & ~ShiftMask) == expected)) {
-                        app_action(a, i);
-                        return;
-                    }
+                if (key_matches(&a->config, i, plain, actual, mods)) {
+                    app_action(a, i);
+                    return;
                 }
             }
         }
@@ -692,9 +699,15 @@ void x11_event(App *a, XEvent *e) {
             a->dirty = true;
         }
         break;
-    case KeyPress: handle_key(a, &e->xkey, true); x11_cursor(a); break;
+    case KeyPress:
+        ipc_activate(&a->ipc);
+        handle_key(a, &e->xkey, true);
+        x11_cursor(a);
+        break;
     case KeyRelease: handle_key(a, &e->xkey, false); x11_cursor(a); break;
     case ButtonPress:
+        ipc_activate(&a->ipc);
+        if (a->load) break;
         a->mx = e->xbutton.x; a->my = e->xbutton.y;
         a->ctrl = e->xbutton.state & ControlMask;
         a->cursor_deadline = now() + 1.6;
@@ -703,6 +716,7 @@ void x11_event(App *a, XEvent *e) {
         x11_cursor(a);
         break;
     case ButtonRelease:
+        if (a->load) break;
         if (a->drag != DRAG_NONE && e->xbutton.button == a->drag_button)
             app_close_drag(a);
         else if (!a->presenting && e->xbutton.button && e->xbutton.button < Button4)
@@ -710,6 +724,7 @@ void x11_event(App *a, XEvent *e) {
         x11_cursor(a);
         break;
     case MotionNotify:
+        if (a->load) break;
         a->ctrl = e->xmotion.state & ControlMask;
         motion(a, e->xmotion.x, e->xmotion.y);
         break;
@@ -725,6 +740,8 @@ void x11_event(App *a, XEvent *e) {
         queue_pointer(a, CUI_EVENT_POINTER_LEAVE, 0, 0, 0);
         break;
     case FocusIn: {
+        if (e->xfocus.mode == NotifyNormal && e->xfocus.detail != NotifyPointer)
+            ipc_activate(&a->ipc);
         if (a->ic) XSetICFocus(a->ic);
         Window root, child;
         int root_x, root_y;

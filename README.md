@@ -22,7 +22,7 @@ Run the installer again to upgrade. It verifies the release checksum and install
 
 ## Use
 
-Open a file from the file manager, drop it onto the window, or run `view FILE`. Opening an image adds the other images in its folder to the filmstrip. Opening a folder starts at its first readable image. For a path that begins with a dash or matches a command, use `view -- FILE`.
+Open a file from the file manager or run `view FILE` to open it in a new window. Use **Ctrl+O** or drop a file onto a View window to replace its contents. A spinner shows while the file loads. Opening an image adds the other images in its folder to the filmstrip. Opening a folder starts at its first readable image. For a path that begins with a dash or matches a command, use `view -- FILE`.
 
 | Key | Action |
 | --- | --- |
@@ -67,9 +67,9 @@ view present on
 view status
 ```
 
-`view open PATH` starts the viewer if needed and returns after the file is accepted or a load error is reported. Other commands target the existing window on the current `DISPLAY`. `view print` opens the print dialog. `view --help` lists the commands. `status` returns JSON with the absolute path, type, one-based index and count, zoom percentage, panel sizes and visibility, presentation mode, and search state. PDF search runs incrementally. Poll `searching` for completion.
+`view open PATH` opens a new window and returns after the file loads or a load error is reported. Use `view open --reuse PATH` to replace the file in the most recently focused View window. Other commands target that window on the current `DISPLAY`. `view print` opens the print dialog. `view --help` lists the commands. `status` returns JSON with the absolute path, type, one-based index and count, zoom percentage, panel sizes and visibility, presentation mode, and loading and search state. PDF search runs incrementally. Poll `searching` for completion.
 
-`view --socket` prints the path to the private Unix `SOCK_SEQPACKET` socket. Send one packet containing NUL-terminated UTF-8 arguments, for example `status\0`. The reply is one packet beginning with ASCII `0` for success or `1` for failure, followed by the optional result or error. Packets are limited to 16 KiB. The server checks the peer UID.
+`view --socket` prints the path to the most recently focused View window's private Unix `SOCK_SEQPACKET` socket. The path targets that window for its lifetime. Send one packet containing NUL-terminated UTF-8 arguments, for example `status\0`. The reply is one packet beginning with ASCII `0` for success or `1` for failure, followed by the optional result or error. Packets are limited to 16 KiB. The server checks the peer UID.
 
 ## Configure
 
