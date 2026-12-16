@@ -13,11 +13,11 @@
 #include <string.h>
 #include <unistd.h>
 
-static bool point(cui_rect r, int x, int y) {
+static bool point(cui_rect r, double x, double y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
-static bool in_findbar(App *, int, int);
+static bool in_findbar(App *, double, double);
 
 static void atom_init(App *a) {
     static char *names[] = {
@@ -76,6 +76,24 @@ static void window_icon(App *a) {
                     XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)pixels, 2 + side * side);
 }
 
+static double session_scale(App *a) {
+    double dpi = xresource_dpi(a->display);
+    return dpi >= 48 && dpi <= 768 ? dpi / 96 : 1;
+}
+
+static void logical_window_size(App *a) {
+    a->w = ceil(a->pixel_w / a->ui_scale);
+    a->h = ceil(a->pixel_h / a->ui_scale);
+}
+
+static void window_size_hints(App *a) {
+    int screen = DefaultScreen(a->display);
+    XSizeHints hints = {.flags = PMinSize,
+        .min_width = fmin(round(360 * a->ui_scale), DisplayWidth(a->display, screen)),
+        .min_height = fmin(round(260 * a->ui_scale), DisplayHeight(a->display, screen))};
+    XSetWMNormalHints(a->display, a->window, &hints);
+}
+
 bool x11_init(App *a) {
     setlocale(LC_CTYPE, "");
     XSetLocaleModifiers("");
@@ -86,17 +104,18 @@ bool x11_init(App *a) {
     Window root = RootWindow(a->display, screen);
     config_load(&a->config, a->display);
     XSelectInput(a->display, root, PropertyChangeMask);
-    a->w = fmin(a->config.width, DisplayWidth(a->display, screen));
-    a->h = fmin(a->config.height, DisplayHeight(a->display, screen));
+    a->ui_scale = session_scale(a);
+    a->pixel_w = fmin(round(a->config.width * a->ui_scale), DisplayWidth(a->display, screen));
+    a->pixel_h = fmin(round(a->config.height * a->ui_scale), DisplayHeight(a->display, screen));
+    logical_window_size(a);
     cui_color bg = a->config.colors[BACKGROUND];
-    a->window = XCreateSimpleWindow(a->display, root, 0, 0, a->w, a->h, 0, 0,
+    a->window = XCreateSimpleWindow(a->display, root, 0, 0, a->pixel_w, a->pixel_h, 0, 0,
                                     (unsigned)bg.r << 16 | (unsigned)bg.g << 8 | bg.b);
     if (!a->window) return false;
     XSelectInput(a->display, a->window, ExposureMask | StructureNotifyMask | KeyPressMask |
         KeyReleaseMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
         FocusChangeMask | PropertyChangeMask | EnterWindowMask | LeaveWindowMask);
-    XSizeHints hints = {.flags = PMinSize, .min_width = 360, .min_height = 260};
-    XSetWMNormalHints(a->display, a->window, &hints);
+    window_size_hints(a);
     XClassHint class = {.res_name = "view", .res_class = "View"};
     XSetClassHint(a->display, a->window, &class);
     XStoreName(a->display, a->window, "View");
@@ -114,7 +133,7 @@ bool x11_init(App *a) {
     }
     Bool detectable = False;
     XkbSetDetectableAutoRepeat(a->display, True, &detectable);
-    renderer_init(&a->renderer, a->display, a->window, &a->config);
+    renderer_init(&a->renderer, a->display, a->window, &a->config, a->ui_scale);
     a->ui = cui_create((cui_config){.width = a->w, .height = a->h, .max_elements = 3072,
         .max_commands = 4096, .frame_bytes = 192 * 1024, .measure_styled = renderer_measure,
         .font_metrics = renderer_metrics, .measure_user = &a->renderer});
@@ -147,13 +166,18 @@ void x11_close(App *a) {
 }
 
 static Cursor bitmap_cursor(App *a, const char *const rows[16], int hot_x, int hot_y, bool transpose) {
-    xcb_point_t light[256], outline[256];
+    xcb_rectangle_t light[256], outline[256];
     unsigned light_count = 0, outline_count = 0;
+    int edge[17];
+    for (int i = 0; i <= 16; ++i) edge[i] = round(i * a->ui_scale);
     for (int y = 0; rows && y < 16 && rows[y]; ++y) {
         for (int x = 0; rows[y][x]; ++x) {
-            xcb_point_t point = transpose ? (xcb_point_t){y, x} : (xcb_point_t){x, y};
-            if (rows[y][x] != ' ') outline[outline_count++] = point;
-            if (rows[y][x] == '.') light[light_count++] = point;
+            int col = transpose ? y : x, row = transpose ? x : y;
+            xcb_rectangle_t pixel = {edge[col], edge[row], edge[col + 1] - edge[col],
+                                     edge[row + 1] - edge[row]};
+            if (!pixel.width || !pixel.height) continue;
+            if (rows[y][x] != ' ') outline[outline_count++] = pixel;
+            if (rows[y][x] == '.') light[light_count++] = pixel;
         }
     }
     /* Xlib's cursor helpers dlopen libXcursor, which can load a second libc into a static build. */
@@ -163,17 +187,18 @@ static Cursor bitmap_cursor(App *a, const char *const rows[16], int hot_x, int h
     xcb_gcontext_t gc = xcb_generate_id(conn);
     xcb_cursor_t cursor = xcb_generate_id(conn);
     uint32_t foreground = 0;
-    xcb_rectangle_t clear = {0, 0, 16, 16};
-    xcb_create_pixmap(conn, 1, source, a->window, 16, 16);
-    xcb_create_pixmap(conn, 1, mask, a->window, 16, 16);
+    xcb_rectangle_t clear = {0, 0, edge[16], edge[16]};
+    xcb_create_pixmap(conn, 1, source, a->window, clear.width, clear.height);
+    xcb_create_pixmap(conn, 1, mask, a->window, clear.width, clear.height);
     xcb_create_gc(conn, gc, source, XCB_GC_FOREGROUND, &foreground);
     xcb_poly_fill_rectangle(conn, source, gc, 1, &clear);
     xcb_poly_fill_rectangle(conn, mask, gc, 1, &clear);
     foreground = 1;
     xcb_change_gc(conn, gc, XCB_GC_FOREGROUND, &foreground);
-    if (light_count) xcb_poly_point(conn, XCB_COORD_MODE_ORIGIN, source, gc, light_count, light);
-    if (outline_count) xcb_poly_point(conn, XCB_COORD_MODE_ORIGIN, mask, gc, outline_count, outline);
-    xcb_create_cursor(conn, cursor, source, mask, 65535, 65535, 65535, 0, 0, 0, hot_x, hot_y);
+    if (light_count) xcb_poly_fill_rectangle(conn, source, gc, light_count, light);
+    if (outline_count) xcb_poly_fill_rectangle(conn, mask, gc, outline_count, outline);
+    xcb_create_cursor(conn, cursor, source, mask, 65535, 65535, 65535, 0, 0, 0,
+                      edge[hot_x], edge[hot_y]);
     xcb_free_gc(conn, gc);
     xcb_free_pixmap(conn, source);
     xcb_free_pixmap(conn, mask);
@@ -402,11 +427,37 @@ static void client_message(App *a, XClientMessageEvent *e) {
     }
 }
 
-static void queue_pointer(App *a, cui_event_type type, int x, int y, unsigned button) {
+static void queue_pointer(App *a, cui_event_type type, double x, double y, unsigned button) {
     cui_queue_event(a->ui, (cui_event){.type = type, .x = x, .y = y,
         .pointer_button = button == Button3 ? CUI_POINTER_SECONDARY :
                           button == Button2 ? CUI_POINTER_MIDDLE : CUI_POINTER_PRIMARY});
     a->dirty = true;
+}
+
+static void refresh_scale(App *a) {
+    double scale = session_scale(a);
+    if (scale == a->ui_scale) return;
+    int page = a->doc.current;
+    app_close_drag(a);
+    a->last_click = 0;
+    a->mx *= a->ui_scale / scale;
+    a->my *= a->ui_scale / scale;
+    a->ui_scale = a->renderer.scale = scale;
+    logical_window_size(a);
+    window_size_hints(a);
+    cui_text_metrics_changed(a->ui);
+    queue_pointer(a, CUI_EVENT_CANCEL, 0, 0, 0);
+    if (a->mx >= 0 && a->my >= 0)
+        queue_pointer(a, CUI_EVENT_POINTER_MOVE, a->mx, a->my, 0);
+    app_icons(a);
+    for (int i = 0; i < POINTER_COUNT; ++i) {
+        if (a->cursors[i]) XFreeCursor(a->display, a->cursors[i]);
+        a->cursors[i] = None;
+    }
+    a->pointer = POINTER_COUNT;
+    app_layout(a);
+    if (a->doc.pdf) app_jump(a, page);
+    x11_cursor(a);
 }
 
 static void queue_key(App *a, cui_event_type type, cui_key key, unsigned mask) {
@@ -525,7 +576,7 @@ static void handle_key(App *a, XKeyEvent *event, bool press) {
         queue_key(a, press ? CUI_EVENT_KEY_DOWN : CUI_EVENT_KEY_UP, key, mods);
 }
 
-static TextPoint pick_text(App *a, int x, int y) {
+static TextPoint pick_text(App *a, double x, double y) {
     TextPoint result = {-1, 0};
     Document *d = &a->doc;
     int index = app_page_at(a, y);
@@ -540,15 +591,17 @@ static TextPoint pick_text(App *a, int x, int y) {
     }
     if (!a->drag_text) return result;
     double px, py;
-    if (!FPDF_DeviceToPage(a->drag_page, 0, 0, roundf(p.w), roundf(p.h), 0,
-                           roundf(x - p.x), roundf(y - p.y), &px, &py)) return result;
+    double scale = a->ui_scale;
+    if (!FPDF_DeviceToPage(a->drag_page, 0, 0, round(p.w * scale), round(p.h * scale), 0,
+                           round((x - p.x) * scale), round((y - p.y) * scale), &px, &py))
+        return result;
     double tolerance = fmax(5, 7 / a->layout.scale);
     int ch = FPDFText_GetCharIndexAtPos(a->drag_text, px, py, tolerance, tolerance);
     if (ch >= 0) result = (TextPoint){index, ch};
     return result;
 }
 
-static bool in_findbar(App *a, int x, int y) {
+static bool in_findbar(App *a, double x, double y) {
     cui_rect c = a->layout.canvas;
     return a->doc.pdf && *a->doc.query && !a->fullscreen && c.w >= 234 &&
            y >= c.y + 10 && y < c.y + 53 && x >= c.x + c.w - fmin(c.w - 24, 428) - 12 &&
@@ -556,7 +609,7 @@ static bool in_findbar(App *a, int x, int y) {
 }
 
 static void press_button(App *a, XButtonEvent *e) {
-    int x = e->x, y = e->y;
+    double x = a->mx, y = a->my;
     bool middle = e->button == Button2;
     if (a->presenting && a->prompt == PROMPT_NONE) {
         if (e->button == Button1 || e->button == Button5) app_action(a, NEXT);
@@ -616,7 +669,7 @@ static void press_button(App *a, XButtonEvent *e) {
     }
     app_close_drag(a);
     bool double_click = !middle && a->last_click && e->time - a->last_click < 290 &&
-                        abs(x - a->last_click_x) < 7 && abs(y - a->last_click_y) < 7;
+                        fabs(x - a->last_click_x) < 7 && fabs(y - a->last_click_y) < 7;
     a->last_click = double_click ? 0 : e->time;
     a->last_click_x = x; a->last_click_y = y;
     if (double_click && !a->doc.pdf) { app_action(a, FULLSCREEN); return; }
@@ -635,7 +688,7 @@ static void press_button(App *a, XButtonEvent *e) {
     a->dirty = true;
 }
 
-static void motion(App *a, int x, int y) {
+static void motion(App *a, double x, double y) {
     if (a->drag == DRAG_PAN) {
         a->pan += x - a->mx;
         a->scroll -= y - a->my;
@@ -667,11 +720,12 @@ void x11_event(App *a, XEvent *e) {
     switch (e->type) {
     case Expose: a->dirty = true; break;
     case ConfigureNotify:
-        if (a->w != e->xconfigure.width || a->h != e->xconfigure.height) {
+        if (a->pixel_w != e->xconfigure.width || a->pixel_h != e->xconfigure.height) {
             int page = a->doc.current;
             int width = a->w;
-            a->w = e->xconfigure.width;
-            a->h = e->xconfigure.height;
+            a->pixel_w = e->xconfigure.width;
+            a->pixel_h = e->xconfigure.height;
+            logical_window_size(a);
             app_layout(a);
             if (a->doc.pdf && width != a->w) app_jump(a, page);
             a->dirty = true;
@@ -679,12 +733,15 @@ void x11_event(App *a, XEvent *e) {
         break;
     case PropertyNotify:
         if (e->xproperty.window == DefaultRootWindow(a->display) &&
-            e->xproperty.atom == XA_RESOURCE_MANAGER && a->config.xresources) {
-            Config updated;
-            config_load(&updated, a->display);
-            memcpy(a->config.colors, updated.colors, sizeof updated.colors);
-            window_icon(a);
-            a->dirty = true;
+            e->xproperty.atom == XA_RESOURCE_MANAGER) {
+            refresh_scale(a);
+            if (a->config.xresources) {
+                Config updated;
+                config_load(&updated, a->display);
+                memcpy(a->config.colors, updated.colors, sizeof updated.colors);
+                window_icon(a);
+                a->dirty = true;
+            }
         }
         if (e->xproperty.window == a->window && !a->fallback_fullscreen &&
             e->xproperty.atom == a->state_atom) {
@@ -708,7 +765,8 @@ void x11_event(App *a, XEvent *e) {
     case ButtonPress:
         ipc_activate(&a->ipc);
         if (a->load) break;
-        a->mx = e->xbutton.x; a->my = e->xbutton.y;
+        a->mx = e->xbutton.x / a->ui_scale;
+        a->my = e->xbutton.y / a->ui_scale;
         a->ctrl = e->xbutton.state & ControlMask;
         a->cursor_deadline = now() + 1.6;
         a->show_cursor = true;
@@ -720,17 +778,19 @@ void x11_event(App *a, XEvent *e) {
         if (a->drag != DRAG_NONE && e->xbutton.button == a->drag_button)
             app_close_drag(a);
         else if (!a->presenting && e->xbutton.button && e->xbutton.button < Button4)
-            queue_pointer(a, CUI_EVENT_POINTER_UP, e->xbutton.x, e->xbutton.y, e->xbutton.button);
+            queue_pointer(a, CUI_EVENT_POINTER_UP, e->xbutton.x / a->ui_scale,
+                          e->xbutton.y / a->ui_scale, e->xbutton.button);
         x11_cursor(a);
         break;
     case MotionNotify:
         if (a->load) break;
         a->ctrl = e->xmotion.state & ControlMask;
-        motion(a, e->xmotion.x, e->xmotion.y);
+        motion(a, e->xmotion.x / a->ui_scale, e->xmotion.y / a->ui_scale);
         break;
     case EnterNotify:
         a->ctrl = e->xcrossing.state & ControlMask;
-        a->mx = e->xcrossing.x; a->my = e->xcrossing.y;
+        a->mx = e->xcrossing.x / a->ui_scale;
+        a->my = e->xcrossing.y / a->ui_scale;
         x11_cursor(a);
         queue_pointer(a, CUI_EVENT_POINTER_ENTER, a->mx, a->my, 0);
         break;
@@ -744,10 +804,13 @@ void x11_event(App *a, XEvent *e) {
             ipc_activate(&a->ipc);
         if (a->ic) XSetICFocus(a->ic);
         Window root, child;
-        int root_x, root_y;
+        int root_x, root_y, x, y;
         unsigned mask = 0;
-        if (XQueryPointer(a->display, a->window, &root, &child, &root_x, &root_y, &a->mx, &a->my, &mask))
+        if (XQueryPointer(a->display, a->window, &root, &child, &root_x, &root_y, &x, &y, &mask)) {
+            a->mx = x / a->ui_scale;
+            a->my = y / a->ui_scale;
             a->ctrl = mask & ControlMask;
+        }
         x11_cursor(a);
         break;
     }

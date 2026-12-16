@@ -80,7 +80,7 @@ bool app_open(App *a, const char *path, const char *password, bool from_prompt, 
         load->password = password ? strdup(password) : NULL;
         load->from_prompt = from_prompt;
         load->reply = reply;
-        load->preview = (App){.config = a->config, .w = a->w, .h = a->h,
+        load->preview = (App){.config = a->config, .w = a->w, .h = a->h, .ui_scale = a->ui_scale,
             .fullscreen = a->presenting ? a->presentation_was_fullscreen : a->fullscreen,
             .info = a->info, .sidebar = a->sidebar, .gallery = a->gallery,
             .thumb_size = a->thumb_size, .sidebar_width = a->sidebar_width, .load_fd = a->load_fd};
@@ -106,9 +106,11 @@ void app_finish_open(App *a) {
     if (eventfd_read(a->load_fd, &count)) return;
     Load *load = a->load;
     pthread_join(load->thread, NULL);
-    if (load->result == DOC_OK && (load->preview.w != a->w || load->preview.h != a->h)) {
+    if (load->result == DOC_OK && (load->preview.w != a->w || load->preview.h != a->h ||
+                                  load->preview.ui_scale != a->ui_scale)) {
         load->preview.w = a->w;
         load->preview.h = a->h;
+        load->preview.ui_scale = a->ui_scale;
         if (!pthread_create(&load->thread, NULL, load_document, load)) return;
     }
     a->load = NULL;
@@ -191,7 +193,7 @@ void app_set_fullscreen(App *a, bool on) {
         if (on) {
             Window child;
             XTranslateCoordinates(a->display, a->window, root, 0, 0, &a->restore_x, &a->restore_y, &child);
-            a->restore_w = a->w; a->restore_h = a->h;
+            a->restore_w = a->pixel_w; a->restore_h = a->pixel_h;
             XWindowAttributes attr;
             XGetWindowAttributes(a->display, root, &attr);
             XRaiseWindow(a->display, a->window);

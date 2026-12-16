@@ -24,16 +24,17 @@ void app_icons(App *a) {
         icon_information_circle, icon_printer, icon_presentation_chart_bar,
     };
     NSVGrasterizer *rast = nsvgCreateRasterizer();
+    int edge = fmax(48, ceil(32 * a->ui_scale));
     for (int i = 0; rast && i < ICONS; ++i) {
         char *source = strdup(sources[i]);
         if (!source) continue;
         NSVGimage *svg = nsvgParse(source, "px", 96);
         free(source);
         if (!svg) continue;
-        int edge = 48;
         unsigned char *pixels = malloc(edge * edge * 4);
         if (pixels) {
             nsvgRasterize(rast, svg, 0, 0, edge / svg->width, pixels, edge, edge, edge * 4);
+            image_free(&a->icons[i]);
             a->icons[i] = (Image){pixels, edge, edge};
         }
         nsvgDelete(svg);
@@ -113,20 +114,21 @@ void app_layout(App *a) {
     if (a->presenting) {
         double w = d->pdf ? d->pages[d->current].w : d->picture.w;
         double h = d->pdf ? d->pages[d->current].h : d->picture.h;
-        a->layout.scale = w > 0 && h > 0 ? fmin(c.w / w, c.h / h) : 1;
+        a->layout.scale = w > 0 && h > 0 ? fmin(c.w / w, c.h / h) : 1 / a->ui_scale;
         return;
     }
     double w = d->pdf ? d->max_width : d->picture.w;
     double h = d->pdf ? d->pages[0].h : d->picture.h;
-    double fit = w > 0 && h > 0 ? fmin(cap_w / w, cap_h / h) : 1;
-    if (!a->config.upscale && !d->pdf) fit = fmin(1, fit);
+    double actual = 1 / a->ui_scale;
+    double fit = w > 0 && h > 0 ? fmin(cap_w / w, cap_h / h) : actual;
+    if (!a->config.upscale && !d->pdf) fit = fmin(actual, fit);
     double scale = fit;
-    if (a->scale_mode == SCALE_ACTUAL) scale = 1;
+    if (a->scale_mode == SCALE_ACTUAL) scale = actual;
     if (a->scale_mode == SCALE_WIDTH && w > 0) scale = cap_w / w;
     if (a->scale_mode == SCALE_MANUAL)
         scale = (d->pdf ? cap_w / d->max_width : fit) * a->zoom;
-    if (d->pdf) scale = fmin(scale, fmin(32768 / d->max_width, 8));
-    a->layout.scale = fmax(.0001, scale);
+    if (d->pdf) scale = fmin(scale, fmin(32768 / d->max_width, 8) * actual);
+    a->layout.scale = fmax(.0001 * actual, scale);
 
     double max_x = fmax(0, (w * a->layout.scale - c.w) / 2);
     a->pan = limit(a->pan, -max_x, max_x);
@@ -316,7 +318,7 @@ static void footer(App *a) {
                   MUTED, false, true, CUI_ALIGN_START);
 
         char zoom[40];
-        snprintf(zoom, sizeof zoom, "%.0f%%", a->layout.scale * 100);
+        snprintf(zoom, sizeof zoom, "%.0f%%", a->layout.scale * a->ui_scale * 100);
         label(a, (cui_rect){a->w - 174, 0, 68, 40}, zoom, a->config.font_size - 1,
               FOREGROUND, false, true, CUI_ALIGN_END);
         const char *fit = a->scale_mode == SCALE_ACTUAL ? "Actual" :
@@ -333,6 +335,7 @@ static void footer(App *a) {
 }
 
 static Image *thumbnail(App *a, int index, int width) {
+    width = round(width * a->ui_scale);
     bool load = false;
     Image *im = document_cached(&a->doc, index, true, width, false, &load);
     if (load && a->thumb_budget > 0) {
@@ -520,14 +523,16 @@ static void info_sidebar(App *a) {
 static void range_rects(App *a, FPDF_PAGE page, FPDF_TEXTPAGE text, cui_rect bounds,
                         int from, int n, cui_color color) {
     int count = FPDFText_CountRects(text, from, n);
+    double scale = a->ui_scale;
+    int w = round(bounds.w * scale), h = round(bounds.h * scale);
     for (int i = 0; i < count && i < 160; ++i) {
         double l, t, r, b;
         int x0, y0, x1, y1;
         if (FPDFText_GetRect(text, i, &l, &t, &r, &b) &&
-            FPDF_PageToDevice(page, 0, 0, roundf(bounds.w), roundf(bounds.h), 0, l, t, &x0, &y0) &&
-            FPDF_PageToDevice(page, 0, 0, roundf(bounds.w), roundf(bounds.h), 0, r, b, &x1, &y1)) {
-            fill(a, (cui_rect){bounds.x + fmin(x0, x1), bounds.y + fmin(y0, y1),
-                 abs(x1 - x0), abs(y1 - y0)}, color, 2);
+            FPDF_PageToDevice(page, 0, 0, w, h, 0, l, t, &x0, &y0) &&
+            FPDF_PageToDevice(page, 0, 0, w, h, 0, r, b, &x1, &y1)) {
+            fill(a, (cui_rect){bounds.x + fmin(x0, x1) / scale, bounds.y + fmin(y0, y1) / scale,
+                 abs(x1 - x0) / scale, abs(y1 - y0) / scale}, color, 2);
         }
     }
 }
@@ -559,18 +564,25 @@ static void pdf_highlights(App *a, int index, cui_rect bounds) {
     if (page) FPDF_ClosePage(page);
 }
 
-static int page_render_width(cui_rect page) { return fmin(4096, fmax(24, roundf(page.w))); }
+static int page_render_width(const App *a, cui_rect page) {
+    return fmin(4096, fmax(24, round(page.w * a->ui_scale)));
+}
 
 static Image fitted_picture(App *a, cui_rect *bounds) {
     Document *d = &a->doc;
     cui_rect c = a->layout.canvas;
     Image im = d->picture;
-    float w = fmax(1, round(im.w * a->layout.scale)), h = fmax(1, round(im.h * a->layout.scale));
-    *bounds = (cui_rect){roundf((c.w - w) / 2 + a->pan), roundf((c.h - h) / 2 - a->scroll), w, h};
-    if (a->layout.scale < .8 && w * h < 10000000) {
-        if (d->scaled_picture.w != (int)w || d->scaled_picture.h != (int)h) {
+    double scale = a->layout.scale * a->ui_scale;
+    int w = fmax(1, round(im.w * scale)), h = fmax(1, round(im.h * scale));
+    double x = c.x + (c.w - w / a->ui_scale) / 2 + a->pan;
+    double y = c.y + (c.h - h / a->ui_scale) / 2 - a->scroll;
+    *bounds = (cui_rect){round(x * a->ui_scale) / a->ui_scale - c.x,
+                        round(y * a->ui_scale) / a->ui_scale - c.y,
+                        w / a->ui_scale, h / a->ui_scale};
+    if (scale < .8 && (double)w * h < 10000000) {
+        if (d->scaled_picture.w != w || d->scaled_picture.h != h) {
             image_free(&d->scaled_picture);
-            d->scaled_picture = image_resize(im, (int)w, (int)h);
+            d->scaled_picture = image_resize(im, w, h);
         }
         if (d->scaled_picture.pixels) im = d->scaled_picture;
     }
@@ -591,7 +603,7 @@ void app_prepare_document(App *a) {
     for (int i = 0; i < d->count && i < 32; ++i) {
         cui_rect page = app_page_rect(a, i);
         if (page.y >= c.y + c.h) break;
-        document_cached(d, i, false, page_render_width(page), true, &a->thumb_pending);
+        document_cached(d, i, false, page_render_width(a, page), true, &a->thumb_pending);
     }
 }
 
@@ -611,7 +623,7 @@ static void canvas(App *a) {
             if (!a->presenting)
                 fill(a, (cui_rect){p.x - 1, p.y - 1, p.w + 2, p.h + 2}, palette(a, BORDER), 0);
             fill(a, p, (cui_color){255, 255, 255, 255}, 0);
-            Image *im = document_cached(d, i, false, page_render_width(p), true, &a->thumb_pending);
+            Image *im = document_cached(d, i, false, page_render_width(a, p), true, &a->thumb_pending);
             if (im) image(a, *im, p, (cui_rect){0}, false, (cui_color){.a = 255});
             else label(a, (cui_rect){p.x, p.y, p.w, p.h}, "Page unavailable", a->config.font_size,
                        BORDER, false, false, CUI_ALIGN_CENTER);
@@ -964,7 +976,7 @@ void app_draw(App *a) {
             fprintf(stderr, "view: CUI %s: %s\n", info.operation, info.message);
         cui_clear_error(a->ui);
     }
-    renderer_paint(&a->renderer, list, palette(a, BACKGROUND));
+    renderer_paint(&a->renderer, list, palette(a, BACKGROUND), a->pixel_w, a->pixel_h);
     for (size_t i = 0; i < sizeof converted / sizeof *converted; ++i) image_free(&converted[i]);
     if (!a->thumb_budget && time >= a->next_thumbnail) a->next_thumbnail = now() + .012;
     if (!*a->hover_label) a->hovered_id = 0;

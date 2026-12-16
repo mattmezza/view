@@ -44,20 +44,35 @@ static const char *resource(XrmDatabase db, const char *name, const char *class)
     return db && XrmGetResource(db, name, class, &type, &value) ? value.addr : "";
 }
 
-static void palette(Config *c, Display *dpy) {
+static XrmDatabase xresources(Display *dpy) {
     XrmInitialize();
     unsigned char *source = NULL;
     XrmDatabase db = NULL;
-    if (c->xresources) {
-        Atom type;
-        int format;
-        unsigned long size, tail;
-        if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), XA_RESOURCE_MANAGER, 0, 262144,
-                               False, XA_STRING, &type, &format, &size, &tail, &source) == Success &&
-            format == 8 && source && !tail)
-            db = XrmGetStringDatabase((const char *)source);
-        if (source) XFree(source);
-    }
+    Atom type;
+    int format;
+    unsigned long size, tail;
+    if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), XA_RESOURCE_MANAGER, 0, 262144,
+                           False, XA_STRING, &type, &format, &size, &tail, &source) == Success &&
+        format == 8 && source && !tail)
+        db = XrmGetStringDatabase((const char *)source);
+    if (source) XFree(source);
+    return db;
+}
+
+double xresource_dpi(Display *dpy) {
+    XrmDatabase db = xresources(dpy);
+    const char *value = resource(db, "Xft.dpi", "Xft.Dpi");
+    char *end;
+    double dpi = strtod(value, &end);
+    if (end == value) dpi = 0;
+    while (isspace((unsigned char)*end)) ++end;
+    if (*end) dpi = 0;
+    if (db) XrmDestroyDatabase(db);
+    return dpi;
+}
+
+static void palette(Config *c, Display *dpy) {
+    XrmDatabase db = c->xresources ? xresources(dpy) : NULL;
     cui_color *p = c->colors;
     p[BACKGROUND] = color_value(dpy, resource(db, "view.background", "View.Background"),
                                 (cui_color){23, 15, 22, 255});

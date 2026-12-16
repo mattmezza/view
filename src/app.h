@@ -46,7 +46,8 @@ typedef struct App {
     struct Load *load;
     int load_fd;
     double next_loading_frame;
-    int w, h, restore_w, restore_h, restore_x, restore_y;
+    int w, h, pixel_w, pixel_h, restore_w, restore_h, restore_x, restore_y;
+    double ui_scale;
     bool fullscreen, fullscreen_requested, fallback_fullscreen, gallery, sidebar, info, dirty, running;
     bool presenting, presentation_was_fullscreen;
     struct { ScaleMode mode; double zoom, scroll, pan; int page; } before_presentation;
@@ -54,7 +55,8 @@ typedef struct App {
     double cursor_deadline, toast_until, next_thumbnail;
     double zoom, scroll, pan;
     int thumbnail_shift, sidebar_shift, thumb_budget, thumb_size, sidebar_width, info_scroll, info_end;
-    int resize_origin, resize_start;
+    double resize_origin;
+    int resize_start;
     unsigned drag_button;
     ScaleMode scale_mode;
     Layout layout;
@@ -67,9 +69,10 @@ typedef struct App {
     Drag drag;
     FPDF_PAGE drag_page;
     FPDF_TEXTPAGE drag_text;
-    int drag_page_index, mx, my;
+    int drag_page_index;
+    double mx, my;
     Time last_click;
-    int last_click_x, last_click_y;
+    double last_click_x, last_click_y;
     int update_fd;
     pid_t update_pid;
     char update[64], update_buffer[512];

@@ -73,7 +73,7 @@ static void status(App *a, char reply[IPC_MAX]) {
         "\"info\":%s,\"presenting\":%s,\"thumbnail_height\":%.0f,\"sidebar_width\":%.0f,"
         "\"metadata_fields\":%d,\"metadata_loading\":%s,\"loading\":%s,"
         "\"query\":", VIEW_VERSION, path, d->pdf ? "pdf" : d->picture.pixels ? "image" : "empty",
-        d->count ? d->current + 1 : 0, d->count, a->layout.scale * 100,
+        d->count ? d->current + 1 : 0, d->count, a->layout.scale * a->ui_scale * 100,
         a->fullscreen ? "true" : "false", a->gallery ? "true" : "false", a->sidebar ? "true" : "false",
         a->info ? "true" : "false", a->presenting ? "true" : "false",
         a->layout.strip.h ? a->layout.strip.h - 42 : 0, a->layout.sidebar.w,
@@ -121,10 +121,10 @@ static bool command(App *a, int argc, const char *const *argv, char reply[IPC_MA
         }
     } else if (!strcmp(cmd, "zoom") && argc == 2 && parse_number(arg, &value) &&
                d->path && value >= 1 && value <= 3200) {
-        app_zoom(a, SCALE_MANUAL, value / 100);
+        app_zoom(a, SCALE_MANUAL, value / (100 * a->ui_scale));
     } else if (!strcmp(cmd, "scroll") && argc == 2 && parse_number(arg, &value) &&
                fabs(value) <= 1000000000) {
-        app_scroll(a, value);
+        app_scroll(a, value / a->ui_scale);
     } else if (!strcmp(cmd, "width") && argc == 1) {
         app_zoom(a, SCALE_WIDTH, 1);
     } else if (!strcmp(cmd, "clear-search") && argc == 1) {

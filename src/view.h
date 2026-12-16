@@ -39,6 +39,7 @@ typedef struct {
 extern const char *const action_names[ACTIONS];
 extern const char *const mime_types[];
 void config_load(Config *, Display *);
+double xresource_dpi(Display *);
 double now(void);
 const char *base_name(const char *);
 bool read_file(const char *, size_t limit, unsigned char **, size_t *);

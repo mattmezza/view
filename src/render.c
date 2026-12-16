@@ -106,13 +106,17 @@ static float scale_for(const stbtt_fontinfo *font, float size) {
     return stbtt_ScaleForMappingEmToPixels(font, size);
 }
 
-bool renderer_metrics(void *user, float size, cui_text_style style, cui_font_metrics *out) {
-    Renderer *r = user;
-    const stbtt_fontinfo *font = &r->fonts[font_index(style)];
+static cui_font_metrics font_metrics(const stbtt_fontinfo *font, float size) {
     int a, d, gap;
     stbtt_GetFontVMetrics(font, &a, &d, &gap);
     float scale = scale_for(font, size);
-    *out = (cui_font_metrics){ceilf(a * scale), ceilf(-d * scale), ceilf((a - d + gap) * scale)};
+    return (cui_font_metrics){ceilf(a * scale), ceilf(-d * scale), ceilf((a - d + gap) * scale)};
+}
+
+bool renderer_metrics(void *user, float size, cui_text_style style, cui_font_metrics *out) {
+    Renderer *r = user;
+    cui_font_metrics m = font_metrics(&r->fonts[font_index(style)], size * r->scale);
+    *out = (cui_font_metrics){m.ascent / r->scale, m.descent / r->scale, m.line_height / r->scale};
     return true;
 }
 
@@ -134,7 +138,7 @@ cui_size renderer_measure(void *user, cui_str text, float size, cui_text_style s
     }
     cui_font_metrics m;
     renderer_metrics(user, size, style, &m);
-    return (cui_size){ceilf(width * scale_for(font, size)), m.line_height};
+    return (cui_size){ceilf(width * scale_for(font, size * r->scale)) / r->scale, m.line_height};
 }
 
 static Glyph *glyph_mask(Renderer *r, int font, int size64, int id) {
@@ -152,8 +156,7 @@ static Glyph *glyph_mask(Renderer *r, int font, int size64, int id) {
 static void text(Renderer *r, Rect clip, cui_draw_command cmd) {
     int f = font_index(cmd.text_style);
     const stbtt_fontinfo *font = &r->fonts[f];
-    cui_font_metrics m;
-    renderer_metrics(r, cmd.font_size, cmd.text_style, &m);
+    cui_font_metrics m = font_metrics(font, cmd.font_size);
     int baseline = (int)roundf(cmd.bounds.y + (cmd.bounds.h - m.line_height) / 2 + m.ascent);
     float scale = scale_for(font, cmd.font_size);
     float x = cmd.bounds.x;
@@ -243,8 +246,9 @@ void renderer_fonts(Renderer *r, const Config *c) {
     }
 }
 
-void renderer_init(Renderer *r, Display *display, Window window, const Config *c) {
-    *r = (Renderer){.display = display, .window = window, .gc = XCreateGC(display, window, 0, NULL)};
+void renderer_init(Renderer *r, Display *display, Window window, const Config *c, double scale) {
+    *r = (Renderer){.display = display, .window = window, .scale = scale,
+                    .gc = XCreateGC(display, window, 0, NULL)};
     renderer_fonts(r, c);
 }
 
@@ -263,14 +267,19 @@ static unsigned long masked(unsigned channel, unsigned long mask) {
     return ((channel * (mask >> shift) + 127) / 255) << shift;
 }
 
-bool renderer_paint(Renderer *r, cui_draw_list list, cui_color background) {
-    if (!r->gc || !resize(r, (int)list.width, (int)list.height)) return false;
+bool renderer_paint(Renderer *r, cui_draw_list list, cui_color background, int w, int h) {
+    if (!r->gc || !resize(r, w, h)) return false;
     uint32_t color = rgb(background);
     for (size_t i = 0, n = (size_t)r->w * r->h; i < n; ++i) r->pixels[i] = color;
     Rect clips[64] = {{0, 0, r->w, r->h}};
     int level = 0;
     for (size_t i = 0; i < list.count; ++i) {
         cui_draw_command cmd = list.commands[i];
+        cmd.bounds = (cui_rect){cmd.bounds.x * r->scale, cmd.bounds.y * r->scale,
+                               cmd.bounds.w * r->scale, cmd.bounds.h * r->scale};
+        cmd.radius *= r->scale;
+        cmd.stroke *= r->scale;
+        cmd.font_size *= r->scale;
         Rect clip = clips[level];
         switch (cmd.type) {
         case CUI_DRAW_CLIP_PUSH:
