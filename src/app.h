@@ -5,6 +5,7 @@
 #include "metadata.h"
 #include "print.h"
 #include "render.h"
+#include "xsettings.h"
 
 typedef enum { PROMPT_NONE, PROMPT_OPEN, PROMPT_PASSWORD, PROMPT_FIND, PROMPT_HELP, PROMPT_PRINT } Prompt;
 typedef enum { SCALE_FIT, SCALE_WIDTH, SCALE_ACTUAL, SCALE_MANUAL } ScaleMode;
@@ -37,6 +38,7 @@ typedef struct App {
     Window drag_source;
     bool drag_uris;
     Config config;
+    XSettings xsettings;
     Renderer renderer;
     cui_context *ui;
     Document doc;

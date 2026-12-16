@@ -54,7 +54,9 @@ jobs:
           fi
           test "$(build/static/view --version)" = "$TAG"
       - name: Smoke-test in Xvfb
-        run: xvfb-run -a -s '-screen 0 1280x900x24' python3 scripts/smoke.py build/static/view
+        run: |
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 scripts/smoke.py build/static/view
+          xvfb-run -a -s '-screen 0 3840x2160x24' python3 -B scripts/dpi.py build/static/view
       - name: Attach binary to release
         env:
           GH_TOKEN: ${{ github.token }}

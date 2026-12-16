@@ -73,6 +73,8 @@ view status
 
 ## Configure
 
+View follows the session DPI for its interface and initial window size, including fractional scaling. It uses XSETTINGS `Xft/DPI`, then Xresources `Xft.dpi`, then 96 DPI. Changes apply to open windows. Layout sizes in the configuration are in logical pixels. At 100% zoom, one image pixel still occupies one display pixel.
+
 Copy the sample to `${XDG_CONFIG_HOME:-~/.config}/view/config` and reload with Ctrl+R. Set `thumb_size` and `sidebar_width` for the starting thumbnail sizes. Dragging changes them for the current session. The sample also lists the font, color, layout, info panel, zoom, update, and key binding settings. Colors use `view.*` Xresources with the wildcard background, foreground, and color4 as fallbacks. `color.*` config entries override Xresources. View follows palette changes from `xrdb` while running. [Sample configuration](view.conf)
 
 ## Build and install from source

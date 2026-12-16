@@ -77,7 +77,8 @@ static void window_icon(App *a) {
 }
 
 static double session_scale(App *a) {
-    double dpi = xresource_dpi(a->display);
+    double dpi = xsettings_dpi(&a->xsettings, a->display);
+    if (dpi < 48 || dpi > 768) dpi = xresource_dpi(a->display);
     return dpi >= 48 && dpi <= 768 ? dpi / 96 : 1;
 }
 
@@ -103,7 +104,8 @@ bool x11_init(App *a) {
     int screen = DefaultScreen(a->display);
     Window root = RootWindow(a->display, screen);
     config_load(&a->config, a->display);
-    XSelectInput(a->display, root, PropertyChangeMask);
+    XSelectInput(a->display, root, PropertyChangeMask | StructureNotifyMask);
+    xsettings_init(&a->xsettings, a->display);
     a->ui_scale = session_scale(a);
     a->pixel_w = fmin(round(a->config.width * a->ui_scale), DisplayWidth(a->display, screen));
     a->pixel_h = fmin(round(a->config.height * a->ui_scale), DisplayHeight(a->display, screen));
@@ -717,9 +719,14 @@ static void motion(App *a, double x, double y) {
 
 void x11_event(App *a, XEvent *e) {
     if (XFilterEvent(e, None)) return;
+    if (xsettings_event(&a->xsettings, a->display, e)) {
+        refresh_scale(a);
+        return;
+    }
     switch (e->type) {
     case Expose: a->dirty = true; break;
     case ConfigureNotify:
+        if (e->xconfigure.window != a->window) break;
         if (a->pixel_w != e->xconfigure.width || a->pixel_h != e->xconfigure.height) {
             int page = a->doc.current;
             int width = a->w;
@@ -821,7 +828,12 @@ void x11_event(App *a, XEvent *e) {
         x11_cursor(a);
         queue_pointer(a, CUI_EVENT_CANCEL, 0, 0, 0);
         break;
-    case DestroyNotify: a->window = None; a->running = false; break;
+    case DestroyNotify:
+        if (e->xdestroywindow.window == a->window) {
+            a->window = None;
+            a->running = false;
+        }
+        break;
     case ClientMessage: client_message(a, &e->xclient); break;
     case SelectionRequest: selection_request(a, &e->xselectionrequest); break;
     case SelectionNotify: selection_received(a, &e->xselection); break;
